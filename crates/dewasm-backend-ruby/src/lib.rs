@@ -1560,9 +1560,9 @@ impl<'a> Gen<'a> {
             I32Add => format!("(({a} + {b}) & 0xffffffff)"),
             I32Sub => format!("(({a} - {b}) & 0xffffffff)"),
             I32Mul => format!("(({a} * {b}) & 0xffffffff)"),
-            I64Add => format!("{}({a} + {b})", self.rt("m64")),
+            I64Add => format!("{}({a} + {b})", self.rt("m64u")),
             I64Sub => format!("{}({a} - {b})", self.rt("m64")),
-            I64Mul => format!("{}({a} * {b})", self.rt("m64")),
+            I64Mul => format!("{}({a} * {b})", self.rt("m64u")),
             I32DivS => format!("{}({a}, {b})", self.rt("i32_div_s")),
             I32DivU => format!("{}({a}, {b})", self.rt("i32_div_u")),
             I32RemS => format!("{}({a}, {b})", self.rt("i32_rem_s")),
@@ -1579,7 +1579,7 @@ impl<'a> Gen<'a> {
             I32ShrS => {
                 format!("(({} >> ({b} & 31)) & 0xffffffff)", self.s32x(a))
             }
-            I64Shl => format!("{}({a} << ({b} & 63))", self.rt("m64")),
+            I64Shl => format!("{}({a} << ({b} & 63))", self.rt("m64u")),
             I64ShrU => format!("({a} >> ({b} & 63))"),
             I64ShrS => {
                 format!("{}({}({a}) >> ({b} & 63))", self.rt("m64"), self.rt("s64"))
