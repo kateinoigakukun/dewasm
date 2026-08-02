@@ -1390,6 +1390,13 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Signed view of an i32, inline. `Rt.s32` branches on the sign bit; the
+    /// XOR-then-subtract form is branchless, evaluates its argument exactly
+    /// once, and needs no call. Identical for every input in `0..2**32`.
+    fn s32x(&self, a: &str) -> String {
+        format!("(({a} ^ 0x8000_0000) - 0x8000_0000)")
+    }
+
     /// An expression in boolean context (an `if`/`br_if` test).
     ///
     /// A wasm comparison yields the i32 0 or 1, and every conditional context
@@ -1423,6 +1430,11 @@ impl<'a> Gen<'a> {
             Expr::Un(UnOp::I32Eqz | UnOp::I64Eqz, a) => format!("{} == 0", self.expr(a)),
             Expr::Bin(op, a, b) => match rel(op) {
                 Some((r, None)) => format!("{} {r} {}", self.expr(a), self.expr(b)),
+                Some((r, Some("s32"))) => format!(
+                    "{} {r} {}",
+                    self.s32x(&self.expr(a)),
+                    self.s32x(&self.expr(b))
+                ),
                 Some((r, Some(sign))) => {
                     let f = self.rt(sign);
                     format!("{f}({}) {r} {f}({})", self.expr(a), self.expr(b))
@@ -1520,11 +1532,11 @@ impl<'a> Gen<'a> {
             I64TruncSatF32U | I64TruncSatF64U => format!("{}({a})", self.rt("i64_trunc_sat_u")),
             I64ExtendI32S => format!("{}({a})", self.rt("i64_extend_i32_s")),
             I64ExtendI32U => a.to_string(),
-            F32ConvertI32S => format!("{}({}({a}).to_f)", self.rt("f32"), self.rt("s32")),
+            F32ConvertI32S => format!("{}({}.to_f)", self.rt("f32"), self.s32x(a)),
             F32ConvertI32U => format!("{}({a}.to_f)", self.rt("f32")),
             F32ConvertI64S => format!("{}({}({a}))", self.rt("cvt_f32_i"), self.rt("s64")),
             F32ConvertI64U => format!("{}({a})", self.rt("cvt_f32_i")),
-            F64ConvertI32S => format!("{}({a}).to_f", self.rt("s32")),
+            F64ConvertI32S => format!("{}.to_f", self.s32x(a)),
             F64ConvertI32U => format!("{a}.to_f"),
             F64ConvertI64S => format!("{}({}({a}))", self.rt("cvt_f64_i"), self.rt("s64")),
             F64ConvertI64U => format!("{}({a})", self.rt("cvt_f64_i")),
@@ -1565,7 +1577,7 @@ impl<'a> Gen<'a> {
             I32Shl => format!("(({a} << ({b} & 31)) & 0xffffffff)"),
             I32ShrU => format!("({a} >> ({b} & 31))"),
             I32ShrS => {
-                format!("(({}({a}) >> ({b} & 31)) & 0xffffffff)", self.rt("s32"))
+                format!("(({} >> ({b} & 31)) & 0xffffffff)", self.s32x(a))
             }
             I64Shl => format!("{}({a} << ({b} & 63))", self.rt("m64")),
             I64ShrU => format!("({a} >> ({b} & 63))"),
@@ -1582,10 +1594,10 @@ impl<'a> Gen<'a> {
             I32GtU | I64GtU => format!("({a} > {b} ? 1 : 0)"),
             I32LeU | I64LeU => format!("({a} <= {b} ? 1 : 0)"),
             I32GeU | I64GeU => format!("({a} >= {b} ? 1 : 0)"),
-            I32LtS => format!("({0}({a}) < {0}({b}) ? 1 : 0)", self.rt("s32")),
-            I32GtS => format!("({0}({a}) > {0}({b}) ? 1 : 0)", self.rt("s32")),
-            I32LeS => format!("({0}({a}) <= {0}({b}) ? 1 : 0)", self.rt("s32")),
-            I32GeS => format!("({0}({a}) >= {0}({b}) ? 1 : 0)", self.rt("s32")),
+            I32LtS => format!("({} < {} ? 1 : 0)", self.s32x(a), self.s32x(b)),
+            I32GtS => format!("({} > {} ? 1 : 0)", self.s32x(a), self.s32x(b)),
+            I32LeS => format!("({} <= {} ? 1 : 0)", self.s32x(a), self.s32x(b)),
+            I32GeS => format!("({} >= {} ? 1 : 0)", self.s32x(a), self.s32x(b)),
             I64LtS => format!("({0}({a}) < {0}({b}) ? 1 : 0)", self.rt("s64")),
             I64GtS => format!("({0}({a}) > {0}({b}) ? 1 : 0)", self.rt("s64")),
             I64LeS => format!("({0}({a}) <= {0}({b}) ? 1 : 0)", self.rt("s64")),
