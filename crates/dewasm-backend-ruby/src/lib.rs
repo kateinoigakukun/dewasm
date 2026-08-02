@@ -519,12 +519,6 @@ impl<'a> Gen<'a> {
         format!("Rt.{name}")
     }
 
-    /// Reference a Memory method, recording its unit.
-    fn mem<'n>(&self, name: &'n str) -> &'n str {
-        self.use_unit(&format!("memory/{name}"));
-        name
-    }
-
     /// Resolve one import and validate its kind (ADR-7's mechanism, generalized to every import kind): a present-but-wrong-kind value raises immediately (a link error), a missing one returns nil so the caller's `|| fallback` applies.
     fn resolve_import_string(&self, kind: &str, module: &str, name: &str) -> String {
         self.use_unit("rt/resolve_import");
@@ -650,6 +644,13 @@ impl<'a> Gen<'a> {
                     .map(|p| p.to_string())
                     .unwrap_or_else(|| "nil".to_string());
                 w.line(format!("@memory = Rt::Memory.new({}, {})", mem.min_pages, max));
+            }
+            if m.imported_memory.is_some() || m.memory.is_some() {
+                // Hoist the raw IO::Buffer so loads/stores hit it directly, past
+                // the Rt::Memory wrapper (ADR-58). Buffer identity survives
+                // `grow` (IO::Buffer#resize is in-place), so a shared imported
+                // memory grown by its owner stays visible here without a re-hoist.
+                w.line("@mem_buf = @memory.buffer");
             }
             for (i, import) in m.imported_tables.iter().enumerate() {
                 w.line(format!(
@@ -899,12 +900,7 @@ impl<'a> Gen<'a> {
                 value,
                 offset,
             } => {
-                w.line(format!(
-                    "@memory.{}({}, {})",
-                    self.mem(store_method(*op)),
-                    self.addr(addr, *offset),
-                    self.expr(value)
-                ));
+                w.line(self.store_inline(*op, &self.addr(addr, *offset), &self.expr(value)));
             }
             Stmt::Block { label, body } => {
                 let crossed = self.is_crossed(label.id);
@@ -1163,6 +1159,86 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Inline load against the hoisted `@mem_buf`, past the `Rt::Memory` wrapper
+    /// (ADR-58). The address is evaluated once into `__a`; an explicit bounds
+    /// check against the *live* buffer size (never a cached bound — a linked
+    /// module can grow a shared memory, ADR-33/ADR-16) raises the spec-pinned
+    /// trap; then the typed accessor reads directly. Signedness and i64 masking
+    /// mirror the `memory/*_load` units exactly (ADR-2, ADR-33).
+    fn load_inline(&self, op: LoadOp, a: &str) -> String {
+        use LoadOp::*;
+        let (n, access): (u64, String) = match op {
+            I32Load => (4, "@mem_buf.get_value(:u32, __a)".to_string()),
+            I64Load => (8, "@mem_buf.get_value(:u64, __a)".to_string()),
+            F32Load => (
+                4,
+                format!(
+                    "{}(@mem_buf.get_value(:u32, __a))",
+                    self.rt("f32_from_bits")
+                ),
+            ),
+            F64Load => (8, "@mem_buf.get_value(:f64, __a)".to_string()),
+            I32Load8S => (1, "@mem_buf.get_value(:S8, __a) & 0xffffffff".to_string()),
+            I32Load8U => (1, "@mem_buf.get_value(:U8, __a)".to_string()),
+            I32Load16S => (2, "@mem_buf.get_value(:s16, __a) & 0xffffffff".to_string()),
+            I32Load16U => (2, "@mem_buf.get_value(:u16, __a)".to_string()),
+            I64Load8S => (
+                1,
+                format!("{}(@mem_buf.get_value(:S8, __a))", self.rt("m64")),
+            ),
+            I64Load8U => (1, "@mem_buf.get_value(:U8, __a)".to_string()),
+            I64Load16S => (
+                2,
+                format!("{}(@mem_buf.get_value(:s16, __a))", self.rt("m64")),
+            ),
+            I64Load16U => (2, "@mem_buf.get_value(:u16, __a)".to_string()),
+            I64Load32S => (
+                4,
+                format!("{}(@mem_buf.get_value(:s32, __a))", self.rt("m64")),
+            ),
+            I64Load32U => (4, "@mem_buf.get_value(:u32, __a)".to_string()),
+        };
+        self.use_unit("rt/trap");
+        format!(
+            "(__a = {a}; Rt.trap(\"out of bounds memory access\") if __a + {n} > @mem_buf.size; {access})"
+        )
+    }
+
+    /// Inline store against the hoisted `@mem_buf` (ADR-58). Address into `__sa`
+    /// and value into `__v` — distinct so a nested load in the value (which
+    /// reuses the load scratch `__a`) cannot clobber the address — and both
+    /// operands are evaluated before the bounds check, matching wasm's
+    /// operand-then-trap order. Narrow masking / f32 bit conversion mirror the
+    /// `memory/*_store` units exactly (ADR-2, ADR-33).
+    fn store_inline(&self, op: StoreOp, a: &str, v: &str) -> String {
+        use StoreOp::*;
+        let (n, set): (u64, String) = match op {
+            I32Store => (4, "@mem_buf.set_value(:u32, __sa, __v)".to_string()),
+            I64Store => (8, "@mem_buf.set_value(:u64, __sa, __v)".to_string()),
+            F32Store => (
+                4,
+                format!(
+                    "@mem_buf.set_value(:u32, __sa, {}(__v))",
+                    self.rt("f32_bits")
+                ),
+            ),
+            F64Store => (8, "@mem_buf.set_value(:f64, __sa, __v)".to_string()),
+            I32Store8 | I64Store8 => (1, "@mem_buf.set_value(:U8, __sa, __v & 0xff)".to_string()),
+            I32Store16 | I64Store16 => (
+                2,
+                "@mem_buf.set_value(:u16, __sa, __v & 0xffff)".to_string(),
+            ),
+            I64Store32 => (
+                4,
+                "@mem_buf.set_value(:u32, __sa, __v & 0xffffffff)".to_string(),
+            ),
+        };
+        self.use_unit("rt/trap");
+        format!(
+            "__sa = {a}; __v = {v}; Rt.trap(\"out of bounds memory access\") if __sa + {n} > @mem_buf.size; {set}"
+        )
+    }
+
     fn expr(&self, expr: &Expr) -> String {
         match expr {
             Expr::I32Const(v) => v.to_string(),
@@ -1188,13 +1264,7 @@ impl<'a> Gen<'a> {
             Expr::GlobalGet(idx) => self.global_ref(*idx),
             Expr::Un(op, a) => self.un(*op, &self.expr(a)),
             Expr::Bin(op, a, b) => self.bin(*op, &self.expr(a), &self.expr(b)),
-            Expr::Load { op, addr, offset } => {
-                format!(
-                    "@memory.{}({})",
-                    self.mem(load_method(*op)),
-                    self.addr(addr, *offset)
-                )
-            }
+            Expr::Load { op, addr, offset } => self.load_inline(*op, &self.addr(addr, *offset)),
             Expr::Select { cond, then, els } => {
                 format!(
                     "({} != 0 ? {} : {})",
@@ -1353,41 +1423,6 @@ fn assign_results(results: &[Temp], call: String) -> String {
             let names = rs.iter().map(|r| temp(*r)).collect::<Vec<_>>().join(", ");
             format!("{names} = {call}")
         }
-    }
-}
-
-fn load_method(op: LoadOp) -> &'static str {
-    use LoadOp::*;
-    match op {
-        I32Load => "i32_load",
-        I64Load => "i64_load",
-        F32Load => "f32_load",
-        F64Load => "f64_load",
-        I32Load8S => "i32_load8_s",
-        I32Load8U => "i32_load8_u",
-        I32Load16S => "i32_load16_s",
-        I32Load16U => "i32_load16_u",
-        I64Load8S => "i64_load8_s",
-        I64Load8U => "i64_load8_u",
-        I64Load16S => "i64_load16_s",
-        I64Load16U => "i64_load16_u",
-        I64Load32S => "i64_load32_s",
-        I64Load32U => "i64_load32_u",
-    }
-}
-
-fn store_method(op: StoreOp) -> &'static str {
-    use StoreOp::*;
-    match op {
-        I32Store => "i32_store",
-        I64Store => "i64_store",
-        F32Store => "f32_store",
-        F64Store => "f64_store",
-        I32Store8 => "i32_store8",
-        I32Store16 => "i32_store16",
-        I64Store8 => "i64_store8",
-        I64Store16 => "i64_store16",
-        I64Store32 => "i64_store32",
     }
 }
 
