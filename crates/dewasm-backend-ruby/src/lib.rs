@@ -144,6 +144,7 @@ fn generate_class_inner(
         uses: RefCell::new(extra_seeds.clone()),
         frames: RefCell::new(FrameSets::default()),
         frame_stack: RefCell::new(Vec::new()),
+        exits: RefCell::new(Vec::new()),
         label_refs: RefCell::new(std::collections::BTreeMap::new()),
         boxed_globals,
         data_file: data_file.map(str::to_string),
@@ -388,21 +389,44 @@ struct FrameSets {
 fn compute_frame_sets(body: &[Stmt]) -> FrameSets {
     let mut sets = FrameSets::default();
     let mut stack: Vec<(u32, bool)> = Vec::new();
-    walk_frame_sets(body, &mut stack, &mut sets);
+    walk_frame_sets(body, &mut stack, &mut sets, &[]);
     sets
 }
 
-fn walk_frame_sets(stmts: &[Stmt], stack: &mut Vec<(u32, bool)>, sets: &mut FrameSets) {
-    for stmt in stmts {
+/// Labels that falling off the end of the current statement list reaches, innermost first.
+///
+/// A `br` to one of them is a jump to where control was already going, so it can
+/// be dropped — and once dropped it no longer *crosses* any frame, which is what
+/// lets those frames shed their epilogue. That matters more than eliding the
+/// jump itself: an epilogue runs on the fall-through path too, so a frame marked
+/// crossed pays a compare on every exit, not only when a branch relays.
+fn falls_through(target: &BrTarget, exits: &[u32]) -> bool {
+    matches!(target, BrTarget::Label { label, is_loop: false, assigns } if assigns.is_empty() && exits.contains(label))
+}
+
+fn walk_frame_sets(
+    stmts: &[Stmt],
+    stack: &mut Vec<(u32, bool)>,
+    sets: &mut FrameSets,
+    exits: &[u32],
+) {
+    let last = stmts.len().saturating_sub(1);
+    for (i, stmt) in stmts.iter().enumerate() {
+        let exits: &[u32] = if i == last { exits } else { &[] };
+        let inner = |l: u32| -> Vec<u32> {
+            let mut v = vec![l];
+            v.extend_from_slice(exits);
+            v
+        };
         match stmt {
             Stmt::Block { label, body } => {
                 stack.push((label.id, false));
-                walk_frame_sets(body, stack, sets);
+                walk_frame_sets(body, stack, sets, &inner(label.id));
                 stack.pop();
             }
             Stmt::Loop { label, body } => {
                 stack.push((label.id, true));
-                walk_frame_sets(body, stack, sets);
+                walk_frame_sets(body, stack, sets, exits);
                 stack.pop();
             }
             Stmt::If {
@@ -411,13 +435,17 @@ fn walk_frame_sets(stmts: &[Stmt], stack: &mut Vec<(u32, bool)>, sets: &mut Fram
                 if label.referenced {
                     stack.push((label.id, false));
                 }
-                walk_frame_sets(then, stack, sets);
-                walk_frame_sets(els, stack, sets);
+                walk_frame_sets(then, stack, sets, &inner(label.id));
+                walk_frame_sets(els, stack, sets, &inner(label.id));
                 if label.referenced {
                     stack.pop();
                 }
             }
-            Stmt::Br(target) => record_target(target, stack, sets),
+            Stmt::Br(target) => {
+                if !falls_through(target, exits) {
+                    record_target(target, stack, sets)
+                }
+            }
             Stmt::BrIf { target, .. } => record_target(target, stack, sets),
             Stmt::BrTable {
                 targets, default, ..
@@ -456,6 +484,8 @@ struct Gen<'a> {
     frames: RefCell<FrameSets>,
     /// Emission-time stack of capturing frames currently open (label ids), pushed/popped around `Block`/`Loop`/referenced-`If` bodies. `branch()` compares the top of this stack against a `br`'s target to decide between the depth-1 fast path (a plain `break`/`next` that leaves the innermost frame directly) and the cascade (`__br = <id>; break`, relayed by each crossed frame's epilogue until the target lands).
     frame_stack: RefCell<Vec<u32>>,
+    /// Labels reachable by falling off the end of the statement being emitted (see `falls_through`). A `br` naming one of them is emitted as nothing.
+    exits: RefCell<Vec<u32>>,
     /// `br` reference counts per label for the function being emitted, used by [`switch::recognize`] to tell a tower's private labels from ones that carry independent meaning.
     label_refs: RefCell<std::collections::BTreeMap<u32, usize>>,
     /// Global indices that need the `Rt::Global` box: imported globals (index space `0..imported_globals.len()`) and every `ExportKind:: Global` target. Computed once in `generate_class_inner`. See the boundary criterion in the comment there and ADR-16.
@@ -920,9 +950,25 @@ impl<'a> Gen<'a> {
     }
 
     fn stmts(&self, w: &mut CodeWriter, stmts: &[Stmt]) {
-        for stmt in stmts {
+        // Only the final statement inherits the enclosing fall-through set; anything before it is followed by more code, so falling out of it goes nowhere useful.
+        let outer = self.exits.borrow().clone();
+        let last = stmts.len().saturating_sub(1);
+        for (i, stmt) in stmts.iter().enumerate() {
+            *self.exits.borrow_mut() = if i == last { outer.clone() } else { Vec::new() };
             self.stmt(w, stmt);
         }
+        *self.exits.borrow_mut() = outer;
+    }
+
+    /// Run `f` with `label` prepended to the fall-through set: leaving the frame it names lands where falling off its body lands.
+    fn with_exit<R>(&self, label: u32, f: impl FnOnce() -> R) -> R {
+        let saved = self.exits.borrow().clone();
+        let mut v = vec![label];
+        v.extend_from_slice(&saved);
+        *self.exits.borrow_mut() = v;
+        let r = f();
+        *self.exits.borrow_mut() = saved;
+        r
     }
 
     fn stmt(&self, w: &mut CodeWriter, stmt: &Stmt) {
@@ -963,7 +1009,9 @@ impl<'a> Gen<'a> {
                 }
                 let crossed = self.is_crossed(label.id);
                 self.frame_stack.borrow_mut().push(label.id);
-                w.block("begin", "end while false", |w| self.stmts(w, body));
+                w.block("begin", "end while false", |w| {
+                    self.with_exit(label.id, || self.stmts(w, body))
+                });
                 if crossed {
                     self.emit_land_or_relay(w, label.id);
                 }
@@ -1007,13 +1055,13 @@ impl<'a> Gen<'a> {
                     if then.is_empty() {
                         w.line("nil");
                     } else {
-                        gen.stmts(w, then);
+                        gen.with_exit(label.id, || gen.stmts(w, then));
                     }
                     w.dedent();
                     if !els.is_empty() {
                         w.line("else");
                         w.indent();
-                        gen.stmts(w, els);
+                        gen.with_exit(label.id, || gen.stmts(w, els));
                         w.dedent();
                     }
                     w.line("end");
@@ -1196,6 +1244,10 @@ impl<'a> Gen<'a> {
             } => {
                 for (dst, src) in assigns {
                     w.line(format!("{} = {}", temp(*dst), temp(*src)));
+                }
+                // Jump to where control was already headed: emit nothing. `compute_frame_sets` skips these too, so the frames they would have crossed shed their epilogues as well.
+                if falls_through(target, &self.exits.borrow()) {
+                    return;
                 }
                 // Fast path — a br whose target is the innermost enclosing frame leaves it directly: `break` out of a block/if's `begin...end while false`, or `next` to take an unwrapped loop's back-edge. Everything else (a br to an outer frame, or a back-edge into a *wrapped* loop, whose body sits in an inner `begin`) sets the pending label variable and `break`s out of the innermost scope; each crossed frame's epilogue then relays `__br` outward until the target lands.
                 let innermost = self.frame_stack.borrow().last() == Some(label);
