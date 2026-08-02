@@ -1,2 +1,1 @@
-# requires: rt/sext
-def i64_extend32_s(x) = sext(x, 32, M64)
+def i64_extend32_s(x) = ((x & 0xffff_ffff) ^ 0x8000_0000) - 0x8000_0000

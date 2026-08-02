@@ -1,6 +1,6 @@
 # ADR-43 — Ruby Backend: i64 Mask Fixnum Fast Path
 
-Status: **Accepted, 2026-07-28.** Implemented in `crates/dewasm-backend-ruby/src/lib.rs` and `runtime/ruby/units/rt/m64.rb`. Refines the masked-unsigned i64 lowering; the numeric conventions of [ADR-2](2-numeric-semantics.md) are unchanged.
+Status: **Superseded by [ADR-58](58-ruby-i64-signed.md), 2026-08-02.** (Originally Accepted 2026-07-28.) The Ruby backend now stores i64 signed, so the masked-unsigned representation this ADR refined — and its `Rt.m64` fast path — no longer exist; the recenter idioms of ADR-58 replace them. The record below is retained for the allocation measurements that motivated the signed switch.
 
 ## Context
 

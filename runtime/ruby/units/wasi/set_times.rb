@@ -1,3 +1,4 @@
+# requires: rt/u64
 # Shared fstflags handling for fd_/path_filestat_set_times. fstflags bits:
 # ATIM = 1, ATIM_NOW = 2, MTIM = 4, MTIM_NOW = 8.
 #
@@ -28,6 +29,7 @@ end
 private :resolve_times
 
 def nanos_to_time(nanos)
+  nanos = Rt.u64(nanos) # timestamp is u64
   Time.at(nanos / 1_000_000_000, nanos % 1_000_000_000, :nanosecond)
 end
 private :nanos_to_time

@@ -8,7 +8,7 @@ def wasi_fd_fdstat_get(fd, out_ptr)
     else
       io.respond_to?(:tty?) && io.tty? ? 2 : 4 # char device / regular file
     end
-  base, inheriting, fdflags = @fd_meta[fd] || [Rt::M64, Rt::M64, 0]
+  base, inheriting, fdflags = @fd_meta[fd] || [-1, -1, 0]
   @memory.fill(out_ptr, 0, 24)
   @memory.i32_store8(out_ptr, filetype)
   @memory.i32_store16(out_ptr + 2, fdflags)

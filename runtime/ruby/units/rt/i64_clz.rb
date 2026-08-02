@@ -1,3 +1,5 @@
 def i64_clz(x)
-  x == 0 ? 64 : 64 - x.bit_length
+  return 64 if x == 0
+  return 0 if x < 0 # bit 63 set in the unsigned view
+  64 - x.bit_length
 end

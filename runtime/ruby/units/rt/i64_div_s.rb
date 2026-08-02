@@ -1,10 +1,8 @@
-# requires: rt/s64, rt/trap, rt/m64
+# requires: rt/trap
 def i64_div_s(a, b)
-  sa = s64(a)
-  sb = s64(b)
-  trap("integer divide by zero") if sb == 0
-  q = sa.abs / sb.abs
-  q = -q if (sa < 0) ^ (sb < 0)
-  trap("integer overflow") if q > 0x7fff_ffff_ffff_ffff
-  m64(q)
+  trap("integer divide by zero") if b == 0
+  q = a.abs / b.abs
+  q = -q if (a < 0) ^ (b < 0)
+  trap("integer overflow") if q > IMAX64 # MIN / -1
+  q
 end

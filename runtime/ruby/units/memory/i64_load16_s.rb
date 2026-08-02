@@ -1,2 +1,2 @@
-# requires: rt/trap, rt/m64
-def i64_load16_s(a) = (Rt.trap("out of bounds memory access") if a + 2 > @size; Rt.m64(@buffer.get_value(:s16, a)))
+# requires: rt/trap
+def i64_load16_s(a) = (Rt.trap("out of bounds memory access") if a + 2 > @size; @buffer.get_value(:s16, a))

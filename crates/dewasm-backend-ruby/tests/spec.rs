@@ -262,7 +262,9 @@ fn nullable_heap_type(hty: &HeapType<'_>) -> bool {
 fn arg_rb(arg: &WastArg<'_>) -> Result<String, String> {
     match arg {
         WastArg::Core(WastArgCore::I32(v)) => Ok((*v as u32).to_string()),
-        WastArg::Core(WastArgCore::I64(v)) => Ok((*v as u64).to_string()),
+        // i32 crosses the boundary unsigned, i64 signed (ADR-58): the Ruby side
+        // keeps i64 as a signed Integer, so pass and compare its signed value.
+        WastArg::Core(WastArgCore::I64(v)) => Ok(v.to_string()),
         WastArg::Core(WastArgCore::F32(f)) => Ok(format!("Rt.f32_from_bits(0x{:x})", f.bits)),
         WastArg::Core(WastArgCore::F64(f)) => Ok(format!("Rt.f64_from_bits(0x{:x})", f.bits)),
         WastArg::Core(WastArgCore::V128(_)) => Err("simd".to_string()),
@@ -283,7 +285,7 @@ fn arg_rb(arg: &WastArg<'_>) -> Result<String, String> {
 fn ret_cmp(value: &str, ret: &WastRet<'_>) -> Result<String, String> {
     match ret {
         WastRet::Core(WastRetCore::I32(v)) => Ok(format!("{value} == {}", *v as u32)),
-        WastRet::Core(WastRetCore::I64(v)) => Ok(format!("{value} == {}", *v as u64)),
+        WastRet::Core(WastRetCore::I64(v)) => Ok(format!("{value} == {}", *v)),
         WastRet::Core(WastRetCore::F32(pattern)) => Ok(match pattern {
             NanPattern::CanonicalNan => {
                 format!("(Rt.f32_bits({value}) & 0x7fffffff) == 0x7fc00000")

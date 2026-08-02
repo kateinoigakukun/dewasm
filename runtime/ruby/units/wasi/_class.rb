@@ -28,9 +28,9 @@ def initialize(args: [], env: {}, preopens: {})
   # a real embedder keeps unrestricted access and path_open derives the
   # narrowed rights from them.
   @fd_meta = {
-    0 => [Rt::M64, Rt::M64, 0],
-    1 => [Rt::M64, Rt::M64, 0],
-    2 => [Rt::M64, Rt::M64, 0],
+    0 => [-1, -1, 0],
+    1 => [-1, -1, 0],
+    2 => [-1, -1, 0],
   }
   # The stdio special-cases (SPIPE on seek/tell/pread/pwrite, no close)
   # key on the objects captured here, in lockstep with the fd table —

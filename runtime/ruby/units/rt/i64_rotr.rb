@@ -1,5 +1,6 @@
-# requires: rt/m64
+# requires: rt/u64, rt/s64
 def i64_rotr(a, b)
-  r = b & 63
-  m64((a >> r) | (a << (64 - r)))
+  n = b & 63
+  ua = u64(a)
+  s64(((ua >> n) | (ua << (64 - n))) & M64)
 end

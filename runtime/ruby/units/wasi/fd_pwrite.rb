@@ -1,9 +1,10 @@
-# requires: memory/i32_load, memory/i32_store, memory/read_string, wasi/rights
+# requires: memory/i32_load, memory/i32_store, memory/read_string, wasi/rights, rt/u64
 def wasi_fd_pwrite(fd, iovs_ptr, iovs_len, offset, nwritten_ptr)
   io = @fds[fd]
   return ERRNO_BADF if io.nil? || io.is_a?(WasiDir)
   return ERRNO_SPIPE if @std_ios.include?(io)
   return ERRNO_NOTCAPABLE unless fd_has_right?(fd, RIGHT_FD_WRITE)
+  offset = Rt.u64(offset) # offset is u64
   written = 0
   iovs_len.times do |i|
     ptr = @memory.i32_load(iovs_ptr + i * 8)

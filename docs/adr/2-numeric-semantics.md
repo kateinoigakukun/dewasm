@@ -1,6 +1,6 @@
 # ADR-2 — Numeric Semantics Strategy for Dynamically-Typed Targets
 
-Status: **Accepted, 2026-07-23.** Backfilled; implemented for Ruby in `runtime/ruby/runtime.rb`. The conventions below bind every backend whose language lacks fixed-width/unsigned integers or 32-bit floats (Ruby, Python, PHP, Bash); Java/Go map to native types instead.
+Status: **Accepted, 2026-07-23.** Backfilled; implemented for Ruby in `runtime/ruby/runtime.rb`. The conventions below bind every backend whose language lacks fixed-width/unsigned integers or 32-bit floats (Ruby, Python, PHP, Bash); Java/Go map to native types instead. Revised by [ADR-58](58-ruby-i64-signed.md): the masked-unsigned *integer storage* rule below is now a per-backend choice for i64 — the Ruby backend stores i64 signed. Everything else here (i32 storage, f32/f64/NaN, traps) stands.
 
 ## Context
 

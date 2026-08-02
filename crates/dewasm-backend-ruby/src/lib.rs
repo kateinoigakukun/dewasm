@@ -1,7 +1,8 @@
 //! Ruby backend: translates dewasm IR into a Ruby class plus a bundled lightweight runtime.
 //!
 //! Lowering conventions (ADR-4; numeric conventions ADR-2):
-//! - i32/i64 are unsigned (masked) Ruby Integers; signed views via `Rt.s32/s64` only where an instruction needs them.
+//! - i32 is an unsigned (masked) Ruby Integer; its signed view via `Rt.s32` only where an instruction needs it.
+//! - i64 is a *signed* Ruby Integer in `[-2**63, 2**63)` (ADR-58): small values stay unboxed Fixnums. `Rt.u64` takes the unsigned view where an instruction needs it; `Rt.wrap64`/`Rt.center64` re-narrow arithmetic results.
 //! - f32/f64 are Ruby Floats; f32 results are re-rounded with `Rt.f32`.
 //! - `br` lowers to a method-local `__br` label-variable cascade: blocks and referenced ifs are `begin...end while false`, loops are `while true`, and a multi-level branch sets `__br` to the target label id and `break`s, each crossed frame's epilogue relaying it until the target lands.
 //!
@@ -1166,7 +1167,8 @@ impl<'a> Gen<'a> {
     fn expr(&self, expr: &Expr) -> String {
         match expr {
             Expr::I32Const(v) => v.to_string(),
-            Expr::I64Const(v) => v.to_string(),
+            // i64 is stored signed (ADR-58): emit the signed decimal so `-1` is a Fixnum, not a Bignum.
+            Expr::I64Const(v) => (*v as i64).to_string(),
             Expr::F32Const(bits) => {
                 let v = f32::from_bits(*bits);
                 if v.is_finite() {
@@ -1242,12 +1244,12 @@ impl<'a> Gen<'a> {
             I64ExtendI32U => a.to_string(),
             F32ConvertI32S => format!("{}({}({a}).to_f)", self.rt("f32"), self.rt("s32")),
             F32ConvertI32U => format!("{}({a}.to_f)", self.rt("f32")),
-            F32ConvertI64S => format!("{}({}({a}))", self.rt("cvt_f32_i"), self.rt("s64")),
-            F32ConvertI64U => format!("{}({a})", self.rt("cvt_f32_i")),
+            F32ConvertI64S => format!("{}({a})", self.rt("cvt_f32_i")),
+            F32ConvertI64U => format!("{}({}({a}))", self.rt("cvt_f32_i"), self.rt("u64")),
             F64ConvertI32S => format!("{}({a}).to_f", self.rt("s32")),
             F64ConvertI32U => format!("{a}.to_f"),
-            F64ConvertI64S => format!("{}({}({a}))", self.rt("cvt_f64_i"), self.rt("s64")),
-            F64ConvertI64U => format!("{}({a})", self.rt("cvt_f64_i")),
+            F64ConvertI64S => format!("{}({a})", self.rt("cvt_f64_i")),
+            F64ConvertI64U => format!("{}({}({a}))", self.rt("cvt_f64_i"), self.rt("u64")),
             F32DemoteF64 => format!("{}({a})", self.rt("f32_demote")),
             F64PromoteF32 => format!("{}({a})", self.rt("f64_promote")),
             I32ReinterpretF32 => format!("{}({a})", self.rt("i32_reinterpret_f32")),
@@ -1268,9 +1270,9 @@ impl<'a> Gen<'a> {
             I32Add => format!("(({a} + {b}) & 0xffffffff)"),
             I32Sub => format!("(({a} - {b}) & 0xffffffff)"),
             I32Mul => format!("(({a} * {b}) & 0xffffffff)"),
-            I64Add => format!("{}({a} + {b})", self.rt("m64")),
-            I64Sub => format!("{}({a} - {b})", self.rt("m64")),
-            I64Mul => format!("{}({a} * {b})", self.rt("m64")),
+            I64Add => format!("{}({a} + {b})", self.rt("wrap64")),
+            I64Sub => format!("{}({a} - {b})", self.rt("wrap64")),
+            I64Mul => format!("{}({a} * {b})", self.rt("center64")),
             I32DivS => format!("{}({a}, {b})", self.rt("i32_div_s")),
             I32DivU => format!("{}({a}, {b})", self.rt("i32_div_u")),
             I32RemS => format!("{}({a}, {b})", self.rt("i32_rem_s")),
@@ -1287,29 +1289,34 @@ impl<'a> Gen<'a> {
             I32ShrS => {
                 format!("(({}({a}) >> ({b} & 31)) & 0xffffffff)", self.rt("s32"))
             }
-            I64Shl => format!("{}({a} << ({b} & 63))", self.rt("m64")),
-            I64ShrU => format!("({a} >> ({b} & 63))"),
-            I64ShrS => {
-                format!("{}({}({a}) >> ({b} & 63))", self.rt("m64"), self.rt("s64"))
-            }
+            I64Shl => format!("{}({a} << ({b} & 63))", self.rt("center64")),
+            I64ShrU => format!("{}({a}, {b})", self.rt("i64_shr_u")),
+            I64ShrS => format!("({a} >> ({b} & 63))"),
             I32Rotl => format!("{}({a}, {b})", self.rt("i32_rotl")),
             I32Rotr => format!("{}({a}, {b})", self.rt("i32_rotr")),
             I64Rotl => format!("{}({a}, {b})", self.rt("i64_rotl")),
             I64Rotr => format!("{}({a}, {b})", self.rt("i64_rotr")),
             I32Eq | I64Eq => format!("({a} == {b} ? 1 : 0)"),
             I32Ne | I64Ne => format!("({a} != {b} ? 1 : 0)"),
-            I32LtU | I64LtU => format!("({a} < {b} ? 1 : 0)"),
-            I32GtU | I64GtU => format!("({a} > {b} ? 1 : 0)"),
-            I32LeU | I64LeU => format!("({a} <= {b} ? 1 : 0)"),
-            I32GeU | I64GeU => format!("({a} >= {b} ? 1 : 0)"),
+            // i32 is unsigned, so its unsigned compares are direct; i64 is signed,
+            // so its unsigned compares take the sign-split helpers (ADR-58).
+            I32LtU => format!("({a} < {b} ? 1 : 0)"),
+            I32GtU => format!("({a} > {b} ? 1 : 0)"),
+            I32LeU => format!("({a} <= {b} ? 1 : 0)"),
+            I32GeU => format!("({a} >= {b} ? 1 : 0)"),
+            I64LtU => format!("{}({a}, {b})", self.rt("i64_lt_u")),
+            I64GtU => format!("{}({a}, {b})", self.rt("i64_gt_u")),
+            I64LeU => format!("{}({a}, {b})", self.rt("i64_le_u")),
+            I64GeU => format!("{}({a}, {b})", self.rt("i64_ge_u")),
             I32LtS => format!("({0}({a}) < {0}({b}) ? 1 : 0)", self.rt("s32")),
             I32GtS => format!("({0}({a}) > {0}({b}) ? 1 : 0)", self.rt("s32")),
             I32LeS => format!("({0}({a}) <= {0}({b}) ? 1 : 0)", self.rt("s32")),
             I32GeS => format!("({0}({a}) >= {0}({b}) ? 1 : 0)", self.rt("s32")),
-            I64LtS => format!("({0}({a}) < {0}({b}) ? 1 : 0)", self.rt("s64")),
-            I64GtS => format!("({0}({a}) > {0}({b}) ? 1 : 0)", self.rt("s64")),
-            I64LeS => format!("({0}({a}) <= {0}({b}) ? 1 : 0)", self.rt("s64")),
-            I64GeS => format!("({0}({a}) >= {0}({b}) ? 1 : 0)", self.rt("s64")),
+            // i64 is already signed: the signed compares are direct.
+            I64LtS => format!("({a} < {b} ? 1 : 0)"),
+            I64GtS => format!("({a} > {b} ? 1 : 0)"),
+            I64LeS => format!("({a} <= {b} ? 1 : 0)"),
+            I64GeS => format!("({a} >= {b} ? 1 : 0)"),
             F32Add => format!("{}({a} + {b})", self.rt("f32")),
             F32Sub => format!("{}({a} - {b})", self.rt("f32")),
             F32Mul => format!("{}({a} * {b})", self.rt("f32")),
