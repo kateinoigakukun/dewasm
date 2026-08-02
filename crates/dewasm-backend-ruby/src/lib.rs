@@ -147,6 +147,11 @@ fn generate_class_inner(
         frame_stack: RefCell::new(Vec::new()),
         exits: RefCell::new(Vec::new()),
         flat: RefCell::new(None),
+        state_outline_min: std::env::var("DEWASM_STATE_OUTLINE_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usize::MAX),
+        pending_states: RefCell::new(None),
         label_refs: RefCell::new(std::collections::BTreeMap::new()),
         boxed_globals,
         data_file: data_file.map(str::to_string),
@@ -477,6 +482,14 @@ fn record_target(target: &BrTarget, stack: &[(u32, bool)], sets: &mut FrameSets)
     }
 }
 
+/// One function's emitted state bodies plus, per state, the boundary chosen for
+/// it by [`plan_state_outlines`] (`None` = stays inline).
+type PendingStates = (
+    u32,
+    Vec<Option<String>>,
+    Vec<Option<(Vec<String>, Vec<String>)>>,
+);
+
 struct Gen<'a> {
     module: &'a Module,
     default_wasi: bool,
@@ -490,6 +503,10 @@ struct Gen<'a> {
     exits: RefCell<Vec<u32>>,
     /// Flat-dispatch plan for the function being emitted, when it has cross-frame branches (see [`flat`]). `branch()` consults it to emit `state = N; next` instead of the cascade.
     flat: RefCell<Option<flat::Plan>>,
+    /// Smallest state count for a function to have its states outlined; `usize::MAX` disables it.
+    state_outline_min: usize,
+    /// State bodies and outlining decisions for the function just emitted, drained into sibling methods by `emit_state_methods`.
+    pending_states: RefCell<Option<PendingStates>>,
     /// `br` reference counts per label for the function being emitted, used by [`switch::recognize`] to tell a tower's private labels from ones that carry independent meaning.
     label_refs: RefCell<std::collections::BTreeMap<u32, usize>>,
     /// Global indices that need the `Rt::Global` box: imported globals (index space `0..imported_globals.len()`) and every `ExportKind:: Global` target. Computed once in `generate_class_inner`. See the boundary criterion in the comment there and ADR-16.
@@ -550,11 +567,6 @@ impl<'a> Gen<'a> {
         } else {
             format!("@g{idx}")
         }
-    }
-
-    /// The trap raised when `IO::Buffer` reports an out-of-range access.
-    fn rt_trap_line(&self, msg: &str) -> String {
-        format!("{}({})", self.rt("trap"), ruby_string(msg))
     }
 
     /// Reference a module-level runtime helper, recording its unit.
@@ -946,6 +958,17 @@ impl<'a> Gen<'a> {
                     // Falling off the body ends the function; leave the dispatch loop.
                     st[last].line(format!("state = {n}; next"));
                     let texts = clean_states(st.into_iter().map(|c| c.finish()).collect());
+                    // Only the big dispatch loops are worth outlining: they are
+                    // the ones ZJIT cannot reach as a monolith, and they are
+                    // where the time is (92.9% of this module's branch cost sits
+                    // in one function). Outlining every function's states
+                    // measured *slower* than not outlining at all — the calls are
+                    // paid everywhere, the compilation only pays where it is hot.
+                    let plans = if texts.len() >= self.state_outline_min {
+                        plan_state_outlines(&texts)
+                    } else {
+                        vec![None; texts.len()]
+                    };
                     w.line("state = 0");
                     w.block("while true", "end", |w| {
                         w.line("case state");
@@ -953,8 +976,25 @@ impl<'a> Gen<'a> {
                             let Some(body) = body else { continue };
                             w.line(format!("when {i}"));
                             w.indent();
-                            for line in body.lines() {
-                                w.line(line);
+                            match &plans[i] {
+                                // Outlined: the arm is the call, and the state's
+                                // writes come back with the next state.
+                                Some((params, outs)) => {
+                                    let lhs = if outs.is_empty() {
+                                        "state".to_string()
+                                    } else {
+                                        format!("state, {}", outs.join(", "))
+                                    };
+                                    w.line(format!(
+                                        "{lhs} = _f{idx}_s{i}({})",
+                                        self.state_args(params)
+                                    ));
+                                }
+                                None => {
+                                    for line in body.lines() {
+                                        w.line(line);
+                                    }
+                                }
                             }
                             w.dedent();
                         }
@@ -965,9 +1005,43 @@ impl<'a> Gen<'a> {
                         w.line("end");
                     });
                     *self.flat.borrow_mut() = None;
+                    self.pending_states.replace(Some((idx, texts, plans)));
                 }
             }
         });
+        self.emit_state_methods(w);
+    }
+
+    /// Argument list for an outlined state: the memory buffer local, when the
+    /// module has one, then the values crossing the boundary.
+    fn state_args(&self, params: &[String]) -> String {
+        let has_mem = self.module.memory.is_some() || self.module.imported_memory.is_some();
+        let mut v: Vec<String> = Vec::new();
+        if has_mem {
+            v.push("mb".to_string());
+        }
+        v.extend(params.iter().cloned());
+        v.join(", ")
+    }
+
+    /// Emit the sibling methods for the states this function outlined.
+    fn emit_state_methods(&self, w: &mut CodeWriter) {
+        let Some((idx, texts, plans)) = self.pending_states.borrow_mut().take() else {
+            return;
+        };
+        for (i, plan) in plans.iter().enumerate() {
+            let Some((params, outs)) = plan else { continue };
+            let Some(body) = texts[i].as_ref() else {
+                continue;
+            };
+            w.line("");
+            let args = self.state_args(params);
+            w.block(format!("def _f{idx}_s{i}({args})"), "end", |w| {
+                for line in state_body_as_method(body, outs).lines() {
+                    w.line(line);
+                }
+            });
+        }
     }
 
     /// Emit a recovered switch as `case … when …`. Integer-literal `when`s let Ruby compile the dispatch to `opt_case_dispatch` (a hash jump) rather than a chain of compares.
@@ -1119,7 +1193,8 @@ impl<'a> Gen<'a> {
             }
             Stmt::Block { label, body } => {
                 // A recovered `switch` keeps only its outermost frame — arms branch to it as the join — and replaces the rest of the tower with one `case`, so those branches stop relaying through the ladder entirely (see `switch`).
-                if let Ok(sw) = switch::recognize(label.id, body, &self.label_refs.borrow()) {
+                let recovered = switch::recognize(label.id, body, &self.label_refs.borrow()).ok();
+                if let Some(sw) = recovered {
                     let crossed = self.is_crossed(label.id);
                     self.frame_stack.borrow_mut().push(label.id);
                     w.block("begin", "end while false", |w| self.switch_stmt(w, &sw));
@@ -1390,6 +1465,11 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// The trap raised when `IO::Buffer` reports an out-of-range access.
+    fn rt_trap_line(&self, msg: &str) -> String {
+        format!("{}({})", self.rt("trap"), ruby_string(msg))
+    }
+
     /// Signed view of an i32, inline. `Rt.s32` branches on the sign bit; the
     /// XOR-then-subtract form is branchless, evaluates its argument exactly
     /// once, and needs no call. Identical for every input in `0..2**32`.
@@ -1477,7 +1557,17 @@ impl<'a> Gen<'a> {
             Expr::LocalGet(idx) => format!("l{idx}"),
             Expr::GlobalGet(idx) => self.global_ref(*idx),
             Expr::Un(op, a) => self.un(*op, &self.expr(a)),
-            Expr::Bin(op, a, b) => self.bin(*op, &self.expr(a), &self.expr(b)),
+            Expr::Bin(op, a, b) => {
+                // wasm masks the shift amount; when it is a literal the mask is
+                // a compile-time fact, not an instruction. `sqlite3-shell`
+                // emitted 3,337 of these, each evaluated on every execution.
+                let b = match (shift_bits(*op), b.as_ref()) {
+                    (Some(bits), Expr::I32Const(v)) => (v & (bits - 1)).to_string(),
+                    (Some(bits), Expr::I64Const(v)) => (v & u64::from(bits - 1)).to_string(),
+                    _ => self.expr(b),
+                };
+                self.bin(*op, &self.expr(a), &b)
+            }
             Expr::Load { op, addr, offset } => {
                 let (ty, wrap) = load_inline(*op);
                 let core = format!("mb.get_value(:{ty}, {})", self.addr(addr, *offset));
@@ -1560,6 +1650,10 @@ impl<'a> Gen<'a> {
             I32Add => format!("(({a} + {b}) & 0xffffffff)"),
             I32Sub => format!("(({a} - {b}) & 0xffffffff)"),
             I32Mul => format!("(({a} * {b}) & 0xffffffff)"),
+            // Masking inline would be one instruction, but 0xffff_ffff_ffff_ffff
+            // exceeds a fixnum, so `&` allocates a Bignum on every i64 op.
+            // `Rt.m64` skips the mask entirely when the value is already in
+            // range, which measured faster than the inline form despite the call.
             I64Add => format!("{}({a} + {b})", self.rt("m64u")),
             I64Sub => format!("{}({a} - {b})", self.rt("m64")),
             I64Mul => format!("{}({a} * {b})", self.rt("m64u")),
@@ -1574,15 +1668,20 @@ impl<'a> Gen<'a> {
             I32And | I64And => format!("({a} & {b})"),
             I32Or | I64Or => format!("({a} | {b})"),
             I32Xor | I64Xor => format!("({a} ^ {b})"),
-            I32Shl => format!("(({a} << ({b} & 31)) & 0xffffffff)"),
-            I32ShrU => format!("({a} >> ({b} & 31))"),
+            I32Shl => format!("(({a} << {}) & 0xffffffff)", mask_amt(b, 31)),
+            I32ShrU => format!("({a} >> {})", mask_amt(b, 31)),
             I32ShrS => {
-                format!("(({} >> ({b} & 31)) & 0xffffffff)", self.s32x(a))
+                format!("(({} >> {}) & 0xffffffff)", self.s32x(a), mask_amt(b, 31))
             }
-            I64Shl => format!("{}({a} << ({b} & 63))", self.rt("m64u")),
-            I64ShrU => format!("({a} >> ({b} & 63))"),
+            I64Shl => format!("{}({a} << {})", self.rt("m64u"), mask_amt(b, 63)),
+            I64ShrU => format!("({a} >> {})", mask_amt(b, 63)),
             I64ShrS => {
-                format!("{}({}({a}) >> ({b} & 63))", self.rt("m64"), self.rt("s64"))
+                format!(
+                    "{}({}({a}) >> {})",
+                    self.rt("m64"),
+                    self.rt("s64"),
+                    mask_amt(b, 63)
+                )
             }
             I32Rotl => format!("{}({a}, {b})", self.rt("i32_rotl")),
             I32Rotr => format!("{}({a}, {b})", self.rt("i32_rotr")),
@@ -1750,6 +1849,142 @@ fn clean_states(texts: Vec<String>) -> Vec<Option<String>> {
         .collect()
 }
 
+/// The `l{n}` / `s{n}` name starting `t`, if it has one.
+fn leading_var(t: &str) -> Option<&str> {
+    let b = t.as_bytes();
+    if b.first().is_none_or(|c| *c != b'l' && *c != b's') {
+        return None;
+    }
+    let end = 1 + b[1..].iter().take_while(|c| c.is_ascii_digit()).count();
+    (end > 1).then(|| &t[..end])
+}
+
+/// Every local/temp name mentioned anywhere in `body`.
+fn scan_vars(body: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let b = body.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        // Names that only look like temps: `:s16` is an `IO::Buffer` type
+        // symbol and `Rt.s64` is a helper method, so a leading `:` or `.`
+        // disqualifies.
+        let boundary = i == 0
+            || !(b[i - 1].is_ascii_alphanumeric()
+                || b[i - 1] == b'_'
+                || b[i - 1] == b':'
+                || b[i - 1] == b'.');
+        if boundary {
+            if let Some(name) = leading_var(&body[i..]) {
+                let after = i + name.len();
+                if after >= b.len() || !(b[after].is_ascii_alphanumeric() || b[after] == b'_') {
+                    out.insert(name.to_string());
+                    i = after;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Maximum values crossing an outlined state's boundary. Every one is
+/// marshalled on each call, so a wide state stays inline.
+const MAX_STATE_LIVE: usize = 14;
+/// Smallest state worth a call: below this the call dominates the body.
+const MIN_STATE_LINES: usize = 3;
+
+/// Split the dispatch arms into those that stay inline and those that become
+/// their own method.
+///
+/// ZJIT is method-based with no on-stack replacement, so a function that is one
+/// giant dispatch loop entered a handful of times is never compiled — on
+/// `sqlite3-shell` that leaves ~38% of runtime permanently interpreted. Giving
+/// each state its own method makes it hot in ZJIT's terms (called once per
+/// transition) and therefore compilable.
+///
+/// Selection is left to ZJIT's own call threshold rather than a static guess:
+/// only states that actually run reach it, and on this module just 77 of 721
+/// states execute at all. What is gated here is the boundary cost — a state is
+/// outlined only when few values cross it and there is enough work to pay for
+/// the call.
+///
+/// A state containing a function `return` is never outlined: `return` inside the
+/// outlined method would return from *it*, not from the wasm function.
+fn plan_state_outlines(texts: &[Option<String>]) -> Vec<Option<(Vec<String>, Vec<String>)>> {
+    texts
+        .iter()
+        .map(|body| {
+            let body = body.as_ref()?;
+            // `__br` belongs to the frames the flattener left structured; it is
+            // not one of the values crossing this boundary, so a state that uses
+            // it cannot be lifted out. A `return` would return from the outlined
+            // method rather than the wasm function.
+            if body.contains("return")
+                || body.contains("__br")
+                || body.lines().count() < MIN_STATE_LINES
+            {
+                return None;
+            }
+            let mut reads: BTreeSet<String> = BTreeSet::new();
+            for name in scan_vars(body) {
+                reads.insert(name);
+            }
+            let mut writes: BTreeSet<String> = BTreeSet::new();
+            for line in body.lines() {
+                // Single or multi-target assignment: `s0 = …` and `s0, s1 = …`
+                // (a call with several results) both write every name on the left.
+                let t = line.trim_start();
+                let Some((lhs, _)) = t.split_once(" = ") else {
+                    continue;
+                };
+                let names: Vec<&str> = lhs.split(", ").collect();
+                if names
+                    .iter()
+                    .all(|n| leading_var(n).map(str::len) == Some(n.len()))
+                {
+                    for n in names {
+                        writes.insert(n.to_string());
+                    }
+                }
+            }
+            let params: Vec<String> = reads.union(&writes).cloned().collect();
+            let outs: Vec<String> = writes.into_iter().collect();
+            if params.len() > MAX_STATE_LIVE {
+                return None;
+            }
+            Some((params, outs))
+        })
+        .collect()
+}
+
+/// Rewrite a state body for life inside its own method: every transition
+/// becomes the method's return value, carrying the next state and the values
+/// the state wrote.
+fn state_body_as_method(body: &str, outs: &[String]) -> String {
+    let ret = |n: &str| {
+        if outs.is_empty() {
+            format!("return {n}")
+        } else {
+            format!("return [{n}, {}]", outs.join(", "))
+        }
+    };
+    body.lines()
+        .map(|l| {
+            let ind = &l[..l.len() - l.trim_start().len()];
+            let t = l.trim();
+            match t
+                .strip_prefix("state = ")
+                .map(|r| r.strip_suffix("; next").unwrap_or(r))
+            {
+                Some(n) if n.bytes().all(|c| c.is_ascii_digit()) => format!("{ind}{}", ret(n)),
+                _ => l.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn temp(t: Temp) -> String {
     format!("s{}", t.depth)
 }
@@ -1806,6 +2041,26 @@ fn store_inline(op: StoreOp) -> (&'static str, Option<&'static str>) {
         F32Store => ("u32", Some("f32bits")),
         I32Store8 | I64Store8 => ("U8", Some("0xff")),
         I32Store16 | I64Store16 => ("u16", Some("0xffff")),
+    }
+}
+
+/// Shift-amount width for the ops whose amount wasm masks, or `None`.
+fn shift_bits(op: BinOp) -> Option<u32> {
+    use BinOp::*;
+    match op {
+        I32Shl | I32ShrU | I32ShrS => Some(32),
+        I64Shl | I64ShrU | I64ShrS => Some(64),
+        _ => None,
+    }
+}
+
+/// The shift amount as emitted: a bare literal when it was folded, else the
+/// runtime mask wasm requires.
+fn mask_amt(b: &str, bits: u32) -> String {
+    if b.bytes().all(|c| c.is_ascii_digit()) {
+        b.to_string()
+    } else {
+        format!("({b} & {bits})")
     }
 }
 
